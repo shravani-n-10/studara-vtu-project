@@ -5,7 +5,10 @@ export interface IUser extends Document {
   email: string;
   phone?: string;
   school?: string;
-  passwordHash: string;
+  passwordHash?: string;
+  googleId?: string;
+  authProvider: 'local' | 'google';
+  avatar?: string;
   createdAt: Date;
 }
 
@@ -15,7 +18,10 @@ const UserSchema = new Schema<IUser>(
     email:        { type: String, required: true, unique: true, lowercase: true, trim: true },
     phone:        { type: String, trim: true },
     school:       { type: String, trim: true },
-    passwordHash: { type: String, required: true },
+    passwordHash: { type: String },
+    googleId:     { type: String, unique: true, sparse: true },
+    authProvider: { type: String, enum: ['local', 'google'], default: 'local' },
+    avatar:       { type: String },
   },
   { timestamps: true }
 );

@@ -23,3 +23,17 @@ services:
         sync: false
       - key: YOUTUBE_API_KEY
         sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false   # OAuth 2.0 Web Client ID for backend token verification
+      - key: VITE_GOOGLE_CLIENT_ID
+        sync: false   # Same Google OAuth Web Client ID for frontend button (build-time)
+      - key: SMTP_HOST
+        sync: false   # Optional: e.g. smtp.gmail.com (for Forgot Password emails)
+      - key: SMTP_PORT
+        sync: false   # Optional: e.g. 587
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: EMAIL_FROM
+        sync: false

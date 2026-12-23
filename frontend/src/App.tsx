@@ -3,21 +3,244 @@
  * Copyright © 2026 STUDARA. All rights reserved.
  */
 
-import { useState, useEffect, FormEvent } from "react";
+import { useState, useEffect, useRef, FormEvent } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import {
   BookOpen, Cpu, Zap, LogOut, User, Search, Play, Award,
   Bookmark, Menu, X, MoreVertical, ArrowLeft, CheckCircle,
-  ChevronDown, ChevronUp
+  ChevronDown, ChevronUp, Eye, EyeOff
 } from "lucide-react";
 
 // --- Constants ---
 const API_BASE = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? '' : 'http://localhost:5000');
+const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID || '';
 
 // --- Types ---
-interface UserData { name: string; email: string; phone?: string; school?: string; }
+interface UserData {
+  name: string;
+  email: string;
+  phone?: string;
+  school?: string;
+  avatar?: string;
+  authProvider?: 'local' | 'google';
+}
 interface Video { id: string; title: string; description: string; thumbnail: string; badge: string; }
 interface ToastMsg { text: string; type: "success" | "error"; }
+
+// --- Validation Helpers (mirror backend rules) ---
+const COMMON_FAKE_PASSWORDS = new Set([
+  'password', 'password1', 'password123', 'password@123', 'pass@123',
+  'p@ssword', 'p@ssw0rd', 'p@ssword123', '12345678', '123456789',
+  '1234567890', '12345678@a', 'qwerty', 'qwerty123', 'qwerty@123',
+  'admin123', 'admin@123', 'welcome123', 'welcome@123', 'test@123',
+  'test1234', 'abc@1234', 'abcd@1234', 'letmein', 'iloveyou',
+  'studara', 'studara@123', 'india@123',
+]);
+
+const FAKE_PHONE_PATTERNS = new Set([
+  '6666666666', '7777777777', '8888888888', '9999999999',
+  '6789012345', '7890123456', '8901234567', '9876543210',
+]);
+
+const normalizeIndianPhone = (input: string): string | null => {
+  const cleaned = input.replace(/[\s\-()]/g, '');
+  const match = cleaned.match(/^(?:\+91|91|0)?([6-9]\d{9})$/);
+  if (!match) return null;
+  const digits = match[1];
+  if (/^(\d)\1{9}$/.test(digits) || FAKE_PHONE_PATTERNS.has(digits)) return null;
+  return `+91${digits}`;
+};
+
+const getPasswordChecks = (password: string) => [
+  { label: 'At least 6 characters', ok: password.length >= 6 },
+  { label: 'One lowercase letter (a-z)', ok: /[a-z]/.test(password) },
+  { label: 'One number (0-9)', ok: /[0-9]/.test(password) },
+  { label: 'One special character (@, #, !, $...)', ok: /[^A-Za-z0-9]/.test(password) },
+];
+
+const validateStrongPassword = (password: string, context?: { name?: string; email?: string }): string | null => {
+  if (password.length < 6) return 'Password must be at least 6 characters long.';
+  if (!/[a-z]/.test(password)) return 'Password must include at least one lowercase letter (a-z).';
+  if (!/[0-9]/.test(password)) return 'Password must include at least one number (0-9).';
+  if (!/[^A-Za-z0-9]/.test(password)) return 'Password must include at least one special character (e.g. @, #, !, $).';
+  if (/(.)\1{3,}/.test(password)) return 'Password cannot contain 4 or more identical characters in a row.';
+  const lower = password.toLowerCase();
+  if (COMMON_FAKE_PASSWORDS.has(lower)) return 'This password is too common or easy to guess. Choose a stronger one.';
+  const sequences = ['0123', '1234', '2345', '3456', '4567', '5678', '6789', '9876', '8765', '7654', 'abcd', 'qwer', 'asdf'];
+  if (sequences.some(seq => lower.includes(seq))) return 'Password cannot contain obvious sequential patterns (e.g. 1234, abcd, qwer).';
+  if (context?.email) {
+    const emailPrefix = context.email.toLowerCase().trim().split('@')[0];
+    if (emailPrefix && emailPrefix.length >= 3 && lower.includes(emailPrefix)) {
+      return 'Password cannot contain your email name.';
+    }
+  }
+  if (context?.name) {
+    const parts = context.name.toLowerCase().trim().split(/\s+/).filter(p => p.length >= 3);
+    if (parts.some(p => lower.includes(p))) return 'Password cannot contain your name.';
+  }
+  return null;
+};
+
+const PasswordInput = ({
+  id,
+  value,
+  onChange,
+  placeholder = '••••••••',
+  minLength,
+  required = true,
+}: {
+  id?: string;
+  value: string;
+  onChange: (value: string) => void;
+  placeholder?: string;
+  minLength?: number;
+  required?: boolean;
+}) => {
+  const [visible, setVisible] = useState(false);
+  return (
+    <div className="relative">
+      <input
+        id={id}
+        type={visible ? 'text' : 'password'}
+        className="input-field pr-12"
+        placeholder={placeholder}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        minLength={minLength}
+        required={required}
+      />
+      <button
+        type="button"
+        onClick={() => setVisible((v) => !v)}
+        className="absolute right-3 top-1/2 -translate-y-1/2 text-white/50 hover:text-white transition-colors p-1 cursor-pointer"
+        aria-label={visible ? 'Hide password' : 'Show password'}
+      >
+        {visible ? <EyeOff size={18} /> : <Eye size={18} />}
+      </button>
+    </div>
+  );
+};
+
+const PasswordStrengthHints = ({ password }: { password: string }) => {
+  if (!password) return null;
+  const checks = getPasswordChecks(password);
+  return (
+    <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-1 text-xs">
+      {checks.map(c => (
+        <div key={c.label} className={`flex items-center gap-1.5 ${c.ok ? 'text-green-400' : 'text-white/40'}`}>
+          <span className={`inline-block w-1.5 h-1.5 rounded-full ${c.ok ? 'bg-green-400' : 'bg-white/30'}`} />
+          {c.label}
+        </div>
+      ))}
+    </div>
+  );
+};
+
+// --- Google Sign-In Button ---
+const GoogleSignInButton = ({
+  onSuccess,
+  onError,
+  label = 'continue_with',
+}: {
+  onSuccess: (user: UserData) => void;
+  onError: (message: string) => void;
+  label?: 'signin_with' | 'signup_with' | 'continue_with';
+}) => {
+  const buttonRef = useRef<HTMLDivElement>(null);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (!GOOGLE_CLIENT_ID) return;
+
+    const handleCredential = async (response: GoogleCredentialResponse) => {
+      setLoading(true);
+      onError('');
+      try {
+        const res = await fetch(`${API_BASE}/api/auth/google`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ credential: response.credential }),
+        });
+        const data = await res.json();
+        if (res.ok && data.user) {
+          onSuccess({
+            name: data.user.name,
+            email: data.user.email,
+            phone: data.user.phone,
+            school: data.user.school,
+            avatar: data.user.avatar,
+            authProvider: data.user.authProvider,
+          });
+        } else {
+          onError(data.error || 'Google Sign-In failed.');
+        }
+      } catch {
+        onError('Network error during Google Sign-In.');
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    const initButton = () => {
+      const gId = window.google?.accounts?.id;
+      if (!gId || !buttonRef.current) return false;
+      buttonRef.current.innerHTML = '';
+      gId.initialize({
+        client_id: GOOGLE_CLIENT_ID,
+        callback: handleCredential,
+      });
+      gId.renderButton(buttonRef.current, {
+        theme: 'filled_black',
+        size: 'large',
+        text: label,
+        shape: 'pill',
+        width: Math.min(340, buttonRef.current.parentElement?.clientWidth || 320),
+      });
+      return true;
+    };
+
+    if (!initButton()) {
+      const timer = setInterval(() => {
+        if (initButton()) clearInterval(timer);
+      }, 300);
+      const stopTimer = setTimeout(() => clearInterval(timer), 8000);
+      return () => {
+        clearInterval(timer);
+        clearTimeout(stopTimer);
+      };
+    }
+  }, [label]);
+
+  return (
+    <div className="w-full">
+      <div className="relative my-5 flex items-center justify-center">
+        <div className="w-full border-t border-white/10" />
+        <span className="absolute bg-[#140507] px-3 text-xs uppercase tracking-wider text-white/40">or</span>
+      </div>
+      {GOOGLE_CLIENT_ID ? (
+        <div className="flex flex-col items-center gap-2">
+          <div ref={buttonRef} className="flex justify-center w-full" />
+          {loading && <p className="text-xs text-white/50">Signing in with Google...</p>}
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={() => onError('Google Sign-In is not configured yet. Add VITE_GOOGLE_CLIENT_ID in frontend/.env and GOOGLE_CLIENT_ID in backend/.env.')}
+          className="w-full py-3 px-4 rounded-full bg-white text-black font-semibold text-sm flex items-center justify-center gap-3 hover:bg-gray-100 transition-colors cursor-pointer"
+        >
+          <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true">
+            <path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.3 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.9 1.2 8 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.6-.4-3.9z"/>
+            <path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.9 1.2 8 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/>
+            <path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.3 0-9.7-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/>
+            <path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.2-2.2 4.1-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.6-.4-3.9z"/>
+          </svg>
+          Continue with Google
+        </button>
+      )}
+    </div>
+  );
+};
 
 // --- Toast ---
 // The AI replies in markdown; show **bold** as real bold instead of raw asterisks.
@@ -84,7 +307,7 @@ const HelpPage = ({ onNavigate }: { onNavigate: (p: string) => void }) => {
     { q:"What subjects are supported?", a:"We currently support Mathematics, Physics, Chemistry, Biology, Computer Science, Social Studies, English, and History across Class 10–12 and Undergraduate levels." },
     { q:"How do I save a video for later?", a:"On the recommendations page, click the 'Save to Watch Later' button below any video card. Access your saved videos from the Dashboard or via your profile menu." },
     { q:"Can I use STUDARA on mobile?", a:"Absolutely. STUDARA is fully responsive and works on all screen sizes — phones, tablets, and desktops." },
-    { q:"How do I reset my password?", a:"Click 'Forgot Password?' on the Login page and enter your registered email. A reset link will be sent (feature active after backend launch)." },
+    { q:"How do I reset my password?", a:"Click 'Forgot Password?' on the Login page and enter your registered email. A secure 15-minute reset link will be sent to your inbox." },
   ];
   return (
     <div className="min-h-screen pt-32 px-4 max-w-3xl mx-auto pb-20">
@@ -115,9 +338,39 @@ const HelpPage = ({ onNavigate }: { onNavigate: (p: string) => void }) => {
 };
 
 // --- Forgot Password Page ---
-const ForgotPasswordPage = ({ onNavigate }: { onNavigate: (p:string)=>void }) => {
+const ForgotPasswordPage = ({ onNavigate }: { onNavigate: (p: string) => void }) => {
   const [email, setEmail] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
   const [sent, setSent] = useState(false);
+  const [message, setMessage] = useState("");
+  const [devResetUrl, setDevResetUrl] = useState("");
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError("");
+    setSubmitting(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/auth/forgot-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: email.trim() }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setMessage(data.message || "If an account with that email exists, a password reset link has been sent.");
+        if (data.devResetUrl) setDevResetUrl(data.devResetUrl);
+        setSent(true);
+      } else {
+        setError(data.error || "Unable to send reset link. Please try again.");
+      }
+    } catch {
+      setError("Network error. Please check your connection.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
     <div className="min-h-screen flex flex-col items-center justify-center px-4 pt-20">
       <div className="w-full max-w-md mb-4">
@@ -125,21 +378,123 @@ const ForgotPasswordPage = ({ onNavigate }: { onNavigate: (p:string)=>void }) =>
       </div>
       <motion.div initial={{ opacity:0, scale:0.95 }} animate={{ opacity:1, scale:1 }} className="glass-card p-8 w-full max-w-md">
         <h2 className="text-3xl font-bold mb-2 text-center">Reset Password</h2>
-        <p className="text-white/50 text-sm text-center mb-8">Enter your email and we'll send a reset link.</p>
+        <p className="text-white/50 text-sm text-center mb-8">Enter your email and we'll send a 15-minute reset link.</p>
         {!sent ? (
-          <form onSubmit={e=>{e.preventDefault();setSent(true);}} className="space-y-5">
+          <form onSubmit={handleSubmit} className="space-y-5">
             <div>
               <label htmlFor="reset-email" className="block text-sm font-medium text-white/60 mb-2">Email Address</label>
               <input id="reset-email" type="email" className="input-field" placeholder="you@example.com" value={email} onChange={e=>setEmail(e.target.value)} required/>
             </div>
-            <button type="submit" className="btn-primary w-full py-4">Send Reset Link</button>
+            {error && <p className="text-red-500 text-sm">{error}</p>}
+            <button type="submit" disabled={submitting} className="btn-primary w-full py-4 disabled:opacity-50">
+              {submitting ? "Sending..." : "Send Reset Link"}
+            </button>
           </form>
         ) : (
           <div className="text-center py-6">
             <CheckCircle className="text-green-400 mx-auto mb-4" size={48}/>
-            <p className="text-green-400 font-semibold">Reset link sent!</p>
-            <p className="text-white/50 text-sm mt-2">If <span className="text-white">{email}</span> is registered, check your inbox.</p>
+            <p className="text-green-400 font-semibold">Check your email</p>
+            <p className="text-white/60 text-sm mt-2">{message}</p>
+            {devResetUrl && (
+              <div className="mt-5 p-3 rounded-xl bg-amber-500/10 border border-amber-400/30 text-left">
+                <p className="text-amber-300 text-xs font-semibold mb-2">Development Mode (SMTP not configured):</p>
+                <a href={devResetUrl} className="text-xs text-white underline break-all hover:text-amber-200">
+                  Open Password Reset Link
+                </a>
+              </div>
+            )}
             <button onClick={()=>onNavigate("login")} className="btn-primary mt-6">Back to Login</button>
+          </div>
+        )}
+      </motion.div>
+    </div>
+  );
+};
+
+// --- Reset Password Page ---
+const ResetPasswordPage = ({ token, onDone, onNavigate }: {
+  token: string;
+  onDone: () => void;
+  onNavigate: (p: string) => void;
+}) => {
+  const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState(false);
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError("");
+    if (password !== confirmPassword) {
+      setError("Passwords do not match.");
+      return;
+    }
+    const pwError = validateStrongPassword(password);
+    if (pwError) {
+      setError(pwError);
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/auth/reset-password`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token, password }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        window.history.replaceState({}, document.title, window.location.pathname);
+        onDone();
+        setSuccess(true);
+      } else {
+        setError(data.error || "Invalid or expired reset link.");
+      }
+    } catch {
+      setError("Network error. Please check your connection.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col items-center justify-center px-4 pt-20">
+      <div className="w-full max-w-md mb-4">
+        <button onClick={()=>onNavigate("login")} className="text-white/60 hover:text-white flex items-center gap-2 transition-colors"><ArrowLeft size={20}/>Back to Login</button>
+      </div>
+      <motion.div initial={{ opacity:0, scale:0.95 }} animate={{ opacity:1, scale:1 }} className="glass-card p-8 w-full max-w-md">
+        <h2 className="text-3xl font-bold mb-2 text-center">Set New Password</h2>
+        <p className="text-white/50 text-sm text-center mb-8">Use 6+ chars with lowercase, number, and symbol.</p>
+        {!success ? (
+          <form onSubmit={handleSubmit} className="space-y-5">
+            <div>
+              <label htmlFor="new-password" className="block text-sm font-medium text-white/60 mb-2">New Password</label>
+              <PasswordInput id="new-password" value={password} onChange={setPassword} minLength={6} />
+              <PasswordStrengthHints password={password} />
+            </div>
+            <div>
+              <label htmlFor="confirm-new-password" className="block text-sm font-medium text-white/60 mb-2">Confirm Password</label>
+              <PasswordInput id="confirm-new-password" value={confirmPassword} onChange={setConfirmPassword} minLength={6} />
+            </div>
+            {error && (
+              <div className="text-red-400 text-sm space-y-2">
+                <p>{error}</p>
+                <button type="button" onClick={()=>onNavigate("forgot")} className="underline text-white/80 hover:text-white">
+                  Request a new reset link
+                </button>
+              </div>
+            )}
+            <button type="submit" disabled={submitting} className="btn-primary w-full py-4 disabled:opacity-50">
+              {submitting ? "Updating..." : "Update Password"}
+            </button>
+          </form>
+        ) : (
+          <div className="text-center py-6">
+            <CheckCircle className="text-green-400 mx-auto mb-4" size={48}/>
+            <p className="text-green-400 font-semibold">Password updated!</p>
+            <p className="text-white/60 text-sm mt-2">You can now log in using your new password.</p>
+            <button onClick={()=>onNavigate("login")} className="btn-primary mt-6">Go to Login</button>
           </div>
         )}
       </motion.div>
@@ -178,6 +533,8 @@ const ProfilePage = ({ user, watchLaterCount, onUpdateUser, onToast, onNavigate 
           email: data.user.email,
           phone: data.user.phone,
           school: data.user.school,
+          avatar: data.user.avatar,
+          authProvider: data.user.authProvider,
         });
         setSaved(true);
         setTimeout(() => setSaved(false), 2000);
@@ -198,7 +555,11 @@ const ProfilePage = ({ user, watchLaterCount, onUpdateUser, onToast, onNavigate 
         <h1 className="text-4xl font-bold mb-8">My Profile</h1>
         <div className="glass-card p-8 mb-6">
           <div className="flex items-center gap-5 mb-8">
-            <div className="w-16 h-16 bg-red-500/20 rounded-full flex items-center justify-center"><User className="text-red-500" size={28}/></div>
+            {user.avatar ? (
+              <img src={user.avatar} alt={user.name} className="w-16 h-16 rounded-full object-cover border border-white/10" referrerPolicy="no-referrer" />
+            ) : (
+              <div className="w-16 h-16 bg-red-500/20 rounded-full flex items-center justify-center"><User className="text-red-500" size={28}/></div>
+            )}
             <div><p className="font-bold text-xl">{user.name}</p><p className="text-white/50 text-sm">{user.email}</p></div>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
@@ -417,7 +778,14 @@ const LoginPage = ({ onLogin, onNavigate }: { onLogin: (user: UserData) => void;
       });
       const data = await res.json();
       if (res.ok) {
-        onLogin({ name: data.user.name, email: data.user.email, phone: data.user.phone, school: data.user.school });
+        onLogin({
+          name: data.user.name,
+          email: data.user.email,
+          phone: data.user.phone,
+          school: data.user.school,
+          avatar: data.user.avatar,
+          authProvider: data.user.authProvider,
+        });
       } else {
         setError(data.error || 'Invalid email or password.');
       }
@@ -455,20 +823,18 @@ const LoginPage = ({ onLogin, onNavigate }: { onLogin: (user: UserData) => void;
           </div>
           <div>
             <label className="block text-sm font-medium text-white/60 mb-2">Password</label>
-            <input 
-              type="password" 
-              className="input-field" 
-              placeholder="••••••••"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              required
-            />
+            <PasswordInput value={password} onChange={setPassword} />
           </div>
           {error && <p className="text-red-500 text-sm">{error}</p>}
           <button type="submit" className="btn-primary w-full py-4" disabled={submitting}>
             {submitting ? 'Signing in...' : 'Login'}
           </button>
-          <div className="flex justify-between text-sm">
+          <GoogleSignInButton
+            label="signin_with"
+            onSuccess={onLogin}
+            onError={setError}
+          />
+          <div className="flex justify-between text-sm pt-2">
             <button type="button" onClick={() => onNavigate("forgot")} className="text-white/40 hover:text-white transition-colors">Forgot Password?</button>
             <button type="button" onClick={() => onNavigate("register")} className="text-red-500 hover:text-red-400">Create Account</button>
           </div>
@@ -493,6 +859,19 @@ const RegisterPage = ({ onRegister, onNavigate }: { onRegister: (user: UserData)
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError('');
+    const normalizedPhone = normalizeIndianPhone(formData.phone);
+    if (!normalizedPhone) {
+      setError('Please enter a valid 10-digit Indian mobile number (starting with 6, 7, 8, or 9).');
+      return;
+    }
+    const pwError = validateStrongPassword(formData.password, {
+      name: formData.name,
+      email: formData.email,
+    });
+    if (pwError) {
+      setError(pwError);
+      return;
+    }
     if (formData.password !== formData.confirmPassword) {
       setError('Passwords do not match.');
       return;
@@ -504,16 +883,23 @@ const RegisterPage = ({ onRegister, onNavigate }: { onRegister: (user: UserData)
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name: formData.name,
-          email: formData.email,
-          phone: formData.phone,
-          school: formData.school,
+          name: formData.name.trim(),
+          email: formData.email.trim(),
+          phone: normalizedPhone,
+          school: formData.school.trim(),
           password: formData.password,
         }),
       });
       const data = await res.json();
       if (res.ok) {
-        onRegister({ name: data.user.name, email: data.user.email, phone: data.user.phone, school: data.user.school });
+        onRegister({
+          name: data.user.name,
+          email: data.user.email,
+          phone: data.user.phone,
+          school: data.user.school,
+          avatar: data.user.avatar,
+          authProvider: data.user.authProvider,
+        });
       } else {
         setError(data.error || 'Registration failed. Please try again.');
       }
@@ -543,7 +929,7 @@ const RegisterPage = ({ onRegister, onNavigate }: { onRegister: (user: UserData)
             <input 
               type="text" 
               className="input-field" 
-              placeholder="John Doe"
+              placeholder="Aarav Sharma"
               value={formData.name}
               onChange={(e) => setFormData({...formData, name: e.target.value})}
               required
@@ -554,29 +940,35 @@ const RegisterPage = ({ onRegister, onNavigate }: { onRegister: (user: UserData)
             <input 
               type="email" 
               className="input-field" 
-              placeholder="john@example.com"
+              placeholder="aarav@example.com"
               value={formData.email}
               onChange={(e) => setFormData({...formData, email: e.target.value})}
               required
             />
           </div>
           <div>
-            <label className="block text-sm font-medium text-white/60 mb-2">Phone</label>
-            <input 
-              type="tel" 
-              className="input-field" 
-              placeholder="+1 234 567 890"
-              value={formData.phone}
-              onChange={(e) => setFormData({...formData, phone: e.target.value})}
-              required
-            />
+            <label className="block text-sm font-medium text-white/60 mb-2">Indian Mobile Number</label>
+            <div className="flex items-center bg-white/5 border border-white/10 rounded-xl focus-within:ring-2 focus-within:ring-red-500/50 transition-all overflow-hidden">
+              <span className="px-3 py-3 text-white/70 font-semibold border-r border-white/10 select-none text-sm">+91</span>
+              <input
+                type="tel"
+                inputMode="numeric"
+                maxLength={10}
+                className="w-full px-3 py-3 bg-transparent focus:outline-none text-white placeholder:text-white/30"
+                placeholder="9845012345"
+                value={formData.phone}
+                onChange={(e) => setFormData({ ...formData, phone: e.target.value.replace(/\D/g, '').slice(0, 10) })}
+                required
+              />
+            </div>
+            <p className="text-[11px] text-white/35 mt-1">10 digits starting with 6, 7, 8, or 9 (India only)</p>
           </div>
           <div className="md:col-span-2">
             <label className="block text-sm font-medium text-white/60 mb-2">School / College</label>
             <input 
               type="text" 
               className="input-field" 
-              placeholder="University of Learning"
+              placeholder="Your School or VTU College"
               value={formData.school}
               onChange={(e) => setFormData({...formData, school: e.target.value})}
               required
@@ -584,24 +976,21 @@ const RegisterPage = ({ onRegister, onNavigate }: { onRegister: (user: UserData)
           </div>
           <div>
             <label className="block text-sm font-medium text-white/60 mb-2">Password</label>
-            <input 
-              type="password" 
-              className="input-field" 
-              placeholder="••••••••"
+            <PasswordInput
+              placeholder="Strong password (6+ chars)"
               value={formData.password}
-              onChange={(e) => setFormData({...formData, password: e.target.value})}
-              required
+              onChange={(val) => setFormData({ ...formData, password: val })}
+              minLength={6}
             />
+            <PasswordStrengthHints password={formData.password} />
           </div>
           <div>
             <label className="block text-sm font-medium text-white/60 mb-2">Confirm Password</label>
-            <input 
-              type="password" 
-              className="input-field" 
-              placeholder="••••••••"
+            <PasswordInput
+              placeholder="Re-enter password"
               value={formData.confirmPassword}
-              onChange={(e) => setFormData({...formData, confirmPassword: e.target.value})}
-              required
+              onChange={(val) => setFormData({ ...formData, confirmPassword: val })}
+              minLength={6}
             />
           </div>
           {error && <p className="text-red-500 text-sm md:col-span-2">{error}</p>}
@@ -609,6 +998,11 @@ const RegisterPage = ({ onRegister, onNavigate }: { onRegister: (user: UserData)
             <button type="submit" className="btn-primary w-full py-4" disabled={submitting}>
               {submitting ? 'Creating account...' : 'Register Now'}
             </button>
+            <GoogleSignInButton
+              label="signup_with"
+              onSuccess={onRegister}
+              onError={setError}
+            />
             <p className="mt-4 text-center text-sm text-white/40">
               Already have an account? <button type="button" onClick={() => onNavigate("login")} className="text-red-500 hover:text-red-400">Login</button>
             </p>
@@ -908,6 +1302,7 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [watchLater, setWatchLater] = useState<Video[]>([]);
   const [toast, setToast] = useState<ToastMsg | null>(null);
+  const [resetToken, setResetToken] = useState<string>("");
   const [lastQuery, setLastQuery] = useState<{ className: string; subject: string; topic: string; language: string } | null>(null);
 
   const showToast = (text: string, type: "success" | "error" = "success") =>
@@ -930,8 +1325,15 @@ export default function App() {
       .catch(() => {});
   };
 
-  // On mount — check if a valid session cookie exists
+  // On mount — detect password reset links and check if a valid session cookie exists
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const tokenFromUrl = params.get('resetToken');
+    if (tokenFromUrl) {
+      setResetToken(tokenFromUrl);
+      setCurrentPage('reset');
+    }
+
     fetch(`${API_BASE}/api/auth/profile`, { credentials: 'include' })
       .then(r => r.ok ? r.json() : null)
       .then(data => {
@@ -941,6 +1343,8 @@ export default function App() {
             email: data.user.email,
             phone: data.user.phone,
             school: data.user.school,
+            avatar: data.user.avatar,
+            authProvider: data.user.authProvider,
           });
           loadWatchLater();
         }
@@ -1076,6 +1480,17 @@ export default function App() {
               {currentPage === "login" && (user ? <Dashboard user={user} onNavigate={setCurrentPage} /> : <LoginPage onLogin={handleLogin} onNavigate={setCurrentPage} />)}
               {currentPage === "register" && (user ? <Dashboard user={user} onNavigate={setCurrentPage} /> : <RegisterPage onRegister={handleLogin} onNavigate={setCurrentPage} />)}
               {currentPage === "forgot" && <ForgotPasswordPage onNavigate={setCurrentPage} />}
+              {currentPage === "reset" && (
+                <ResetPasswordPage
+                  token={resetToken}
+                  onDone={() => {
+                    setResetToken("");
+                    setUser(null);
+                    setWatchLater([]);
+                  }}
+                  onNavigate={setCurrentPage}
+                />
+              )}
               {currentPage === "dashboard" && (user ? <Dashboard user={user} onNavigate={setCurrentPage} /> : <LoginPage onLogin={handleLogin} onNavigate={setCurrentPage} />)}
               {currentPage === "profile" && (user ? (
                 <ProfilePage
